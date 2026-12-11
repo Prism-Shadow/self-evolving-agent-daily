@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>差了一个词的恶性 Bug：让 Agent 性能下降且解码 KV 缓存作废</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 36px 20px 64px;
+      background: #ffffff;
+      color: #111827;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 16px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      max-width: 680px;
+      margin: 0 auto;
+    }
+    p {
+      margin: 0 0 14px;
+    }
+    ol {
+      margin: 0 0 16px;
+      padding-left: 22px;
+    }
+    li {
+      margin-bottom: 6px;
+    }
+    code {
+      font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: #f3f4f6;
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+    figure {
+      margin: 20px 0;
+      padding: 18px 16px 14px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+    }
+    figure svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    figcaption {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: #6b7280;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+<main>
+
+  <p><strong>一个字段就能毁掉你的整个 Harness。</strong>跟大家分享一个今天写代码时遇到的恶性 Bug。</p>
+
+  <p>我给自己的 Harness 做了一套统一协议 <strong>MMSP</strong>，因此 Harness 侧的上下文是不会出 Bug 的。但最近用新版跑 DeepSeek 这种 Reasoning 模型时，我发现始终看不到模型的 <code>thinking</code> 内容，觉得很奇怪，就去查了一下，结果发现上游明明是能返回思考的，到我这边却完全收不到。</p>
+
+  <p>用户这边看不到思考过程倒是小事，最坏的是这会造成两个结果：</p>
+
+  <ol>
+    <li><strong>多步工具调用不回传思考，模型性能会下降</strong>；</li>
+    <li><strong>这部分的缓存命中始终会丢失一部分</strong>。虽然不是全部丢失，但是模型解码时候留下的 KV 就没法用了（在常见参数下，单轮缓存命中率会直接从 <strong>80.0% 跌到 57.1%</strong>）。</li>
+  </ol>
+
+  <figure>
+    <svg viewBox="0 0 680 376" role="img" aria-label="正常情况与 Bug 情况下的 KV 缓存命中率对比与公式测算">
+      <!-- Row 1: GPU KV after decoding -->
+      <text x="10" y="20" fill="#4b5563" font-size="12.5" font-weight="600">1. 上一轮模型解码完成后，GPU 显存里留下的 KV 序列：</text>
+      <rect x="10" y="28" width="180" height="36" rx="6" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5" />
+      <text x="100" y="51" text-anchor="middle" fill="#374151" font-size="12" font-weight="600">历史上下文 (2,000)</text>
+
+      <rect x="194" y="28" width="170" height="36" rx="6" fill="#d2e3fc" stroke="#1a73e8" stroke-width="1.5" />
+      <text x="279" y="51" text-anchor="middle" fill="#0842a0" font-size="12" font-weight="600">思考 Thinking (1,500)</text>
+
+      <rect x="368" y="28" width="136" height="36" rx="6" fill="#e8f0fe" stroke="#4285f4" stroke-width="1.5" />
+      <text x="436" y="51" text-anchor="middle" fill="#0b57d0" font-size="12" font-weight="600">工具调用 (500)</text>
+
+      <!-- Row 2: Normal next step -->
+      <text x="10" y="92" fill="#065f46" font-size="12.5" font-weight="600">2. 正常情况：下一轮回传思考（前缀连续对齐，解码留下的 KV 100% 复用）：</text>
+      <rect x="10" y="100" width="180" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="100" y="123" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">历史上下文 · 命中 ✓</text>
+
+      <rect x="194" y="100" width="170" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="279" y="123" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">思考 · 解码 KV 命中 ✓</text>
+
+      <rect x="368" y="100" width="136" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="436" y="123" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">工具调用 · 命中 ✓</text>
+
+      <rect x="508" y="100" width="162" height="36" rx="6" fill="#ffffff" stroke="#9ca3af" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="589" y="123" text-anchor="middle" fill="#4b5563" font-size="12">工具结果 (1,000)</text>
+
+      <!-- Row 3: Bug next step -->
+      <text x="10" y="164" fill="#991b1b" font-size="12.5" font-weight="600">3. Bug 情况：漏掉思考（中间断层，解码留下的 KV 全部作废，工具调用被迫重算）：</text>
+      <rect x="10" y="172" width="180" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="100" y="195" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">历史上下文 · 命中 ✓</text>
+
+      <rect x="194" y="172" width="150" height="36" rx="6" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="269" y="195" text-anchor="middle" fill="#b91c1c" font-size="11.5" font-weight="600">⚡ 缺了思考，前缀断开</text>
+
+      <rect x="348" y="172" width="156" height="36" rx="6" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="426" y="195" text-anchor="middle" fill="#991b1b" font-size="11.5" font-weight="600">工具调用 · 失效重算 ✗</text>
+
+      <rect x="508" y="172" width="162" height="36" rx="6" fill="#ffffff" stroke="#9ca3af" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="589" y="195" text-anchor="middle" fill="#4b5563" font-size="12">工具结果 (1,000)</text>
+
+      <!-- Side by Side Comparison Formula Cards -->
+      <!-- Left: Normal Hit Rate -->
+      <rect x="10" y="226" width="322" height="140" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="24" y="249" fill="#065f46" font-size="12.5" font-weight="600">正常情况缓存命中率</text>
+      <text x="24" y="273" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">Hit% = (历史 + 思考 + 工具调用)</text>
+      <text x="24" y="290" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">       / (历史 + 思考 + 工具调用 + 结果)</text>
+      <line x1="24" y1="303" x2="318" y2="303" stroke="#a7f3d0" stroke-width="1" />
+      <text x="24" y="324" fill="#374151" font-size="11.5">代入数字: (2000 + 1500 + 500) / 5000</text>
+      <text x="24" y="349" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="15" font-weight="700">= 80.0% 缓存命中率</text>
+
+      <!-- Right: Bug Hit Rate -->
+      <rect x="348" y="226" width="322" height="140" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="362" y="249" fill="#991b1b" font-size="12.5" font-weight="600">Bug 情况缓存命中率（漏掉思考）</text>
+      <text x="362" y="273" fill="#991b1b" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">Hit% = 历史</text>
+      <text x="362" y="290" fill="#991b1b" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">       / (历史 + 工具调用 + 结果)</text>
+      <line x1="362" y1="303" x2="656" y2="303" stroke="#fecaca" stroke-width="1" />
+      <text x="362" y="324" fill="#374151" font-size="11.5">代入数字: 2000 / (2000 + 500 + 1000)</text>
+      <text x="362" y="349" fill="#b91c1c" font-family="JetBrains Mono, SF Mono, monospace" font-size="15" font-weight="700">= 57.1% 命中率 (暴跌 22.9%)</text>
+    </svg>
+    <figcaption>中间漏掉思考后，刚解码出来的 KV 命中率从 100% 变成 0%，单轮整体缓存命中率从 80.0% 跌到 57.1%。</figcaption>
+  </figure>
+
+  <p>性能和成本都会造成恶劣影响，于是我立马锁定是协议转换出了问题。调研以后发现果不其然，不同上游使用的字段名称<strong>就差了一个词</strong>，DeepSeek 官方用的是 <code>reasoning_text</code>，另一个 Provider 用的是 <code>reasoning_summary_text</code>，结果我只适配了前者，导致后者被不预期地丢掉了。</p>
+
+  <figure>
+    <svg viewBox="0 0 680 148" role="img" aria-label="不同上游字段名一词之差导致思考流被丢弃">
+      <defs>
+        <marker id="zh-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#4285f4" />
+        </marker>
+        <marker id="zh-arr-drop" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#ef4444" />
+        </marker>
+      </defs>
+
+      <!-- Upstream 1 -->
+      <rect x="10" y="16" width="230" height="46" rx="8" fill="#e8f0fe" stroke="#4285f4" stroke-width="1.5" />
+      <text x="125" y="35" text-anchor="middle" fill="#111827" font-size="12" font-weight="600">DeepSeek 官方</text>
+      <text x="125" y="52" text-anchor="middle" fill="#0b57d0" font-family="JetBrains Mono, SF Mono, monospace" font-size="11">reasoning_text</text>
+
+      <!-- Upstream 2 -->
+      <rect x="10" y="80" width="230" height="46" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="125" y="99" text-anchor="middle" fill="#111827" font-size="12" font-weight="600">另一个 Provider（差一个词）</text>
+      <text x="125" y="116" text-anchor="middle" fill="#b91c1c" font-family="JetBrains Mono, SF Mono, monospace" font-size="11">reasoning_summary_text</text>
+
+      <path d="M240,39 L286,39" fill="none" stroke="#4285f4" stroke-width="1.5" marker-end="url(#zh-arr-blue)" />
+      <path d="M240,103 L286,103" fill="none" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#zh-arr-drop)" />
+
+      <!-- MMSP Adapter -->
+      <rect x="288" y="16" width="164" height="110" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="1.5" />
+      <text x="370" y="66" text-anchor="middle" fill="#111827" font-size="13" font-weight="600">MMSP 协议转换</text>
+      <text x="370" y="86" text-anchor="middle" fill="#4b5563" font-size="11">只适配了前者</text>
+
+      <path d="M452,39 L498,39" fill="none" stroke="#4285f4" stroke-width="1.5" marker-end="url(#zh-arr-blue)" />
+      <path d="M452,103 L498,103" fill="none" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#zh-arr-drop)" />
+
+      <!-- Outcomes -->
+      <rect x="500" y="16" width="170" height="46" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="585" y="44" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">正常转为 thinking ✓</text>
+
+      <rect x="500" y="80" width="170" height="46" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="585" y="108" text-anchor="middle" fill="#991b1b" font-size="12" font-weight="600">被静默丢弃 ✗</text>
+    </svg>
+    <figcaption>不同上游字段名称仅差一个 <code>summary</code>，导致后者在协议转换时被意外丢弃。</figcaption>
+  </figure>
+
+  <p>修完之后最大的感想就是，即使写 Harness 听起来多么高大上，但可能就这么一点小问题，就会让你的 Agent 全部完蛋。</p>
+
+  <p>大家如果在 Claude Code 里面使用 DeepSeek（或者在 Harness 里接入任何第三方模型），一定要仔细观察思考内容能不能正常回传。我很担心不一致的第三方字段名，会在你完全不知道的时候让 Agent 准确率大幅下降、缓存命中被严重破坏。我也期待像 Magpie 这样的社区能妥善处理好这类问题，让大家更省心。</p>
+
+</main>
+</body>
+</html>

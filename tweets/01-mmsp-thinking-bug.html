@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A One Word Protocol Bug That Silently Tanks Agent Performance and KV Cache</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 36px 20px 64px;
+      background: #ffffff;
+      color: #111827;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 16px;
+      line-height: 1.68;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      max-width: 680px;
+      margin: 0 auto;
+    }
+    p {
+      margin: 0 0 14px;
+    }
+    ol {
+      margin: 0 0 16px;
+      padding-left: 22px;
+    }
+    li {
+      margin-bottom: 6px;
+    }
+    code {
+      font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: #f3f4f6;
+      padding: 2px 5px;
+      border-radius: 4px;
+    }
+    figure {
+      margin: 20px 0;
+      padding: 18px 16px 14px;
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+    }
+    figure svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    figcaption {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: #6b7280;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+<main>
+
+  <p><strong>One wrong field name can ruin your entire Agent Harness.</strong> Wanted to share a nasty bug I ran into today.</p>
+
+  <p>I built a unified protocol called <strong>MMSP</strong> for the Harness, so the context logic on the Harness side stays clean and should not have bugs. But when testing our new version with a DeepSeek reasoning model, I noticed the model's <code>thinking</code> content never showed up. It felt really weird, so I checked the upstream response directly. Upstream was returning thinking tokens the whole time, yet I was receiving none of it.</p>
+
+  <p>Users not seeing the thinking process in the UI is a small thing. The worst part is that it causes two bad outcomes:</p>
+
+  <ol>
+    <li><strong>Model performance drops in multi step tool calls</strong>, because thinking blocks are never passed back into the context for the next turn.</li>
+    <li><strong>Part of the cache hit rate is always lost</strong>. It is not a total cache miss, since earlier turns still hit, <strong>but the KV cache left behind during model decoding becomes completely unusable</strong> (in a typical turn, cache hit rate drops from <strong>80.0% to 57.1%</strong>).</li>
+  </ol>
+
+  <figure>
+    <svg viewBox="0 0 680 376" role="img" aria-label="Cache Hit Rate comparison between Normal and Bug cases">
+      <!-- Row 1: GPU KV after decoding -->
+      <text x="10" y="20" fill="#4b5563" font-size="12.5" font-weight="600">1. KV left in GPU memory after decoding finishes:</text>
+      <rect x="10" y="28" width="180" height="36" rx="6" fill="#f3f4f6" stroke="#d1d5db" stroke-width="1.5" />
+      <text x="100" y="50" text-anchor="middle" fill="#374151" font-size="12" font-weight="600">History (2,000)</text>
+
+      <rect x="194" y="28" width="170" height="36" rx="6" fill="#d2e3fc" stroke="#1a73e8" stroke-width="1.5" />
+      <text x="279" y="50" text-anchor="middle" fill="#0842a0" font-size="12" font-weight="600">Thinking (1,500)</text>
+
+      <rect x="368" y="28" width="136" height="36" rx="6" fill="#e8f0fe" stroke="#4285f4" stroke-width="1.5" />
+      <text x="436" y="50" text-anchor="middle" fill="#0b57d0" font-size="12" font-weight="600">Tool Call (500)</text>
+
+      <!-- Row 2: Normal next step -->
+      <text x="10" y="92" fill="#065f46" font-size="12.5" font-weight="600">2. Normal Next Turn (Thinking echoed back, decoded KV hits 100%):</text>
+      <rect x="10" y="100" width="180" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="100" y="122" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">History · Hit ✓</text>
+
+      <rect x="194" y="100" width="170" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="279" y="122" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Thinking · Hit ✓</text>
+
+      <rect x="368" y="100" width="136" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="436" y="122" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Tool Call · Hit ✓</text>
+
+      <rect x="508" y="100" width="162" height="36" rx="6" fill="#ffffff" stroke="#9ca3af" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="589" y="122" text-anchor="middle" fill="#4b5563" font-size="12">Tool Result (1,000)</text>
+
+      <!-- Row 3: Bug next step -->
+      <text x="10" y="164" fill="#991b1b" font-size="12.5" font-weight="600">3. Bug Next Turn (Thinking dropped, prefix breaks and decoded KV is wasted):</text>
+      <rect x="10" y="172" width="180" height="36" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="100" y="194" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">History · Hit ✓</text>
+
+      <rect x="194" y="172" width="150" height="36" rx="6" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="269" y="194" text-anchor="middle" fill="#b91c1c" font-size="11.5" font-weight="600">⚡ Missing Thinking</text>
+
+      <rect x="348" y="172" width="156" height="36" rx="6" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="426" y="194" text-anchor="middle" fill="#991b1b" font-size="11.5" font-weight="600">Tool Call · Miss ✗</text>
+
+      <rect x="508" y="172" width="162" height="36" rx="6" fill="#ffffff" stroke="#9ca3af" stroke-width="1.5" stroke-dasharray="4 3" />
+      <text x="589" y="194" text-anchor="middle" fill="#4b5563" font-size="12">Tool Result (1,000)</text>
+
+      <!-- Side by Side Comparison Formula Cards -->
+      <!-- Left: Normal Hit Rate -->
+      <rect x="10" y="226" width="322" height="140" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="24" y="249" fill="#065f46" font-size="12.5" font-weight="600">Normal Cache Hit Rate</text>
+      <text x="24" y="273" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">Hit% = (History + Thinking + ToolCall)</text>
+      <text x="24" y="290" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">       / Total_Input</text>
+      <line x1="24" y1="303" x2="318" y2="303" stroke="#a7f3d0" stroke-width="1" />
+      <text x="24" y="324" fill="#374151" font-size="11.5">Example: (2000 + 1500 + 500) / 5000</text>
+      <text x="24" y="349" fill="#065f46" font-family="JetBrains Mono, SF Mono, monospace" font-size="15" font-weight="700">= 80.0% Cache Hit Rate</text>
+
+      <!-- Right: Bug Hit Rate -->
+      <rect x="348" y="226" width="322" height="140" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="362" y="249" fill="#991b1b" font-size="12.5" font-weight="600">Bug Cache Hit Rate (Thinking Dropped)</text>
+      <text x="362" y="273" fill="#991b1b" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">Hit% = History</text>
+      <text x="362" y="290" fill="#991b1b" font-family="JetBrains Mono, SF Mono, monospace" font-size="11.5" font-weight="600">       / (History + ToolCall + Result)</text>
+      <line x1="362" y1="303" x2="656" y2="303" stroke="#fecaca" stroke-width="1" />
+      <text x="362" y="324" fill="#374151" font-size="11.5">Example: 2000 / (2000 + 500 + 1000)</text>
+      <text x="362" y="349" fill="#b91c1c" font-family="JetBrains Mono, SF Mono, monospace" font-size="15" font-weight="700">= 57.1% Hit Rate (-22.9%)</text>
+    </svg>
+    <figcaption>Dropping Thinking invalidates the decoded KV (0% reuse) and pulls turn cache hit rate down from 80.0% to 57.1%.</figcaption>
+  </figure>
+
+  <p>Both performance and cost take a nasty hit, so I immediately locked onto protocol conversion. After checking how different providers stream responses, sure enough, their field names differed by <strong>just one word</strong>. Official DeepSeek uses <code>reasoning_text</code>, while another provider uses <code>reasoning_summary_text</code>. I had only adapted the first one, so the second one got dropped unexpectedly.</p>
+
+  <figure>
+    <svg viewBox="0 0 680 148" role="img" aria-label="One word field difference in MMSP protocol conversion">
+      <defs>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#4285f4" />
+        </marker>
+        <marker id="arr-drop" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,1 L9,5 L0,9 Z" fill="#ef4444" />
+        </marker>
+      </defs>
+
+      <!-- Upstream 1 -->
+      <rect x="10" y="16" width="230" height="46" rx="8" fill="#e8f0fe" stroke="#4285f4" stroke-width="1.5" />
+      <text x="125" y="35" text-anchor="middle" fill="#111827" font-size="12" font-weight="600">DeepSeek Official</text>
+      <text x="125" y="52" text-anchor="middle" fill="#0b57d0" font-family="JetBrains Mono, SF Mono, monospace" font-size="11">reasoning_text</text>
+
+      <!-- Upstream 2 -->
+      <rect x="10" y="80" width="230" height="46" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="125" y="99" text-anchor="middle" fill="#111827" font-size="12" font-weight="600">Another Provider (1 word diff)</text>
+      <text x="125" y="116" text-anchor="middle" fill="#b91c1c" font-family="JetBrains Mono, SF Mono, monospace" font-size="11">reasoning_summary_text</text>
+
+      <path d="M240,39 L286,39" fill="none" stroke="#4285f4" stroke-width="1.5" marker-end="url(#arr-blue)" />
+      <path d="M240,103 L286,103" fill="none" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-drop)" />
+
+      <!-- MMSP Adapter -->
+      <rect x="288" y="16" width="164" height="110" rx="10" fill="#d2e3fc" stroke="#1a73e8" stroke-width="1.5" />
+      <text x="370" y="66" text-anchor="middle" fill="#111827" font-size="13" font-weight="600">MMSP Adapter</text>
+      <text x="370" y="86" text-anchor="middle" fill="#4b5563" font-size="11">Only matched first field</text>
+
+      <path d="M452,39 L498,39" fill="none" stroke="#4285f4" stroke-width="1.5" marker-end="url(#arr-blue)" />
+      <path d="M452,103 L498,103" fill="none" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-drop)" />
+
+      <!-- Outcomes -->
+      <rect x="500" y="16" width="170" height="46" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5" />
+      <text x="585" y="44" text-anchor="middle" fill="#065f46" font-size="12" font-weight="600">Converted to thinking ✓</text>
+
+      <rect x="500" y="80" width="170" height="46" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.5" />
+      <text x="585" y="108" text-anchor="middle" fill="#991b1b" font-size="12" font-weight="600">Silently dropped ✗</text>
+    </svg>
+    <figcaption>A one word field name difference between providers caused the adapter to silently drop the thinking stream.</figcaption>
+  </figure>
+
+  <p>Even though building an Agent Harness sounds fancy and high level, in reality a tiny issue like this is enough to ruin your entire agent.</p>
+
+  <p>If you are using DeepSeek inside Claude Code (or plugging any third party model into a harness), please check closely whether thinking content is actually being passed back across turns. I really worry that inconsistent third party field names could quietly tank your agent's accuracy and wreck your cache hit rate without you ever noticing. I also hope communities like Magpie can handle these details cleanly so everyone has one less thing to worry about.</p>
+
+</main>
+</body>
+</html>
